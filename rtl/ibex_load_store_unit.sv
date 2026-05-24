@@ -484,7 +484,43 @@ module ibex_load_store_unit #(
     endcase
   end
 
-  assign lsu_req_done_o = (lsu_req_i | (ls_fsm_cs != IDLE)) & (ls_fsm_ns == IDLE);
+  // lsu_req_done_o was originally:
+  //   (lsu_req_i | (ls_fsm_cs != IDLE)) & (ls_fsm_ns == IDLE)
+  // which routes lsu_req_i through the full FSM next-state mux (the longest
+  // combinational chain inside the LSU) before reaching the output. The
+  // output feeds back into id_stage.stall_mem -> controller.ctrl_fsm_ns,
+  // forming the dominant component of the chip's longest topological path.
+  //
+  // The rewrite below computes lsu_req_done_o directly from `ls_fsm_cs`
+  // (a flop output) and the LSU bus inputs, *without* threading lsu_req_i
+  // through the entire ls_fsm_ns case tree. Correctness argument:
+  //
+  //   * lsu_req_i is read by the FSM only inside the IDLE case. In every
+  //     non-IDLE state the FSM's next state is independent of lsu_req_i.
+  //   * Per-state "ns == IDLE" conditions (enumerated from the FSM body):
+  //       IDLE                      : ns==IDLE iff (lsu_req_i & data_gnt_i
+  //                                                & ~split_misaligned_access)
+  //       WAIT_GNT_MIS              : ns is never IDLE
+  //       WAIT_RVALID_MIS           : ns==IDLE iff (data_rvalid_i | pmp_err_q)
+  //                                                & data_gnt_i
+  //       WAIT_GNT                  : ns==IDLE iff (data_gnt_i | pmp_err_q)
+  //       WAIT_RVALID_MIS_GNTS_DONE : ns==IDLE iff data_rvalid_i
+  //   * The (cs==state) terms decode directly from the FSM flop output, so
+  //     the path from lsu_req_i to lsu_req_done_o is
+  //     AND(lsu_req_i, cs==IDLE, data_gnt_i, ~split_misaligned) -> OR ->
+  //     output (~3 levels). The original was ~10 levels through the
+  //     ls_fsm_ns mux tree.
+  //   * Logical equivalence is bit-for-bit; this is the original
+  //     `(lsu_req_i | (cs!=IDLE)) & (ns==IDLE)` rewritten as a sum of
+  //     per-state terms with the IDLE-case lsu_req_i factor pulled out.
+  assign lsu_req_done_o =
+      ( lsu_req_i & (ls_fsm_cs == IDLE)
+                  & data_gnt_i & ~split_misaligned_access) |
+      ((ls_fsm_cs == WAIT_RVALID_MIS)
+                  & (data_rvalid_i | pmp_err_q) & data_gnt_i) |
+      ((ls_fsm_cs == WAIT_GNT)
+                  & (data_gnt_i | pmp_err_q)) |
+      ((ls_fsm_cs == WAIT_RVALID_MIS_GNTS_DONE) & data_rvalid_i);
 
   // registers for FSM
   always_ff @(posedge clk_i or negedge rst_ni) begin
